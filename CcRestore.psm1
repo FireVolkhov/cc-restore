@@ -189,7 +189,7 @@ function Write-State {
     $tmp = $Path + '.tmp'
     [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
     if (Test-Path -LiteralPath $Path) {
-        [IO.File]::Replace($tmp, $Path, $null)
+        [IO.File]::Replace($tmp, $Path, [NullString]::Value)   # not $null: PowerShell would pass it as an empty string
     }
     else {
         [IO.File]::Move($tmp, $Path)
