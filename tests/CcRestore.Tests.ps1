@@ -130,3 +130,35 @@ Describe 'Invoke-WatchTick' {
         (Read-State -Path $path).lastTick | Should Be 300
     }
 }
+
+Describe 'Select-RestoreSet' {
+    function E($key, $sid, $started, $seen) {
+        [pscustomobject]@{ key=$key; sessionId=$sid; startedAt=$started; lastSeen=$seen; cwd='D:\a'; flags=@() }
+    }
+    $state = [pscustomobject]@{ lastTick = 1000000; sessions = @(
+        (E 'A' 'a'     30 1000000),
+        (E 'B' 'b'     10 910000),    # exactly on the window edge: included
+        (E 'C' 'c'     20 909999),    # just outside: excluded
+        (E 'D' 'live1' 40 1000000),   # already running: excluded
+        (E 'E' 'a'      5 950000)     # same sessionId as A, seen earlier: dropped
+    ) }
+    $r = @(Select-RestoreSet -State $state -LiveSessionIds @('live1'))
+    It 'selects sessions alive within the window, deduplicated, oldest first' {
+        ($r | ForEach-Object { $_.key }) -join ',' | Should Be 'B,A'
+    }
+    It 'returns nothing for a null state' {
+        @(Select-RestoreSet -State $null -LiveSessionIds @()).Count | Should Be 0
+    }
+}
+
+Describe 'New-RestorePlan' {
+    $entries = @(
+        [pscustomobject]@{ sessionId='has'; cwd='D:\ok' },
+        [pscustomobject]@{ sessionId='empty'; cwd='D:\ok' },
+        [pscustomobject]@{ sessionId='has'; cwd='D:\gone' })
+    $p = @(New-RestorePlan -Entries $entries -TestCwd { param($c) $c -eq 'D:\ok' } -TestTranscript { param($s) $s -eq 'has' })
+    It 'resumes, starts fresh, or skips' {
+        ($p | ForEach-Object { $_.action }) -join ',' | Should Be 'resume,fresh,skip'
+        $p[2].reason | Should Be 'cwd-missing'
+    }
+}

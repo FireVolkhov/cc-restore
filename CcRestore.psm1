@@ -208,3 +208,47 @@ function Invoke-WatchTick {
     Write-State -Path $StatePath -State $new
     return $true
 }
+
+# ---- restore -----------------------------------------------------------------
+
+function Select-RestoreSet {
+    # Sessions that were alive within WindowMs before the watcher's last tick,
+    # i.e. the ones that died together with the system rather than being closed
+    # earlier by the user. Oldest first, one entry per sessionId, minus the ones
+    # that are already running.
+    param($State, [string[]]$LiveSessionIds, [long]$WindowMs = 90000)
+    if ($null -eq $State) { return @() }
+    $lastTick = [long](Get-Prop $State 'lastTick')
+    $best = @{}
+    foreach ($e in @(Get-Prop $State 'sessions')) {
+        if ($null -eq $e) { continue }
+        $sid = [string](Get-Prop $e 'sessionId')
+        $seen = [long](Get-Prop $e 'lastSeen')
+        if ($seen -lt ($lastTick - $WindowMs)) { continue }
+        if (@($LiveSessionIds) -contains $sid) { continue }
+        if ($best.ContainsKey($sid)) {
+            $other = $best[$sid]
+            $otherSeen = [long](Get-Prop $other 'lastSeen')
+            $newer = ($seen -gt $otherSeen) -or
+                     (($seen -eq $otherSeen) -and ([long](Get-Prop $e 'startedAt') -gt [long](Get-Prop $other 'startedAt')))
+            if (-not $newer) { continue }
+        }
+        $best[$sid] = $e
+    }
+    return @($best.Values | Sort-Object { [long](Get-Prop $_ 'startedAt') })
+}
+
+function New-RestorePlan {
+    # Decides per session: resume it, start a fresh one (nothing was ever said in
+    # it, so there is no transcript to resume), or skip it.
+    param([object[]]$Entries, [scriptblock]$TestCwd, [scriptblock]$TestTranscript)
+    $plan = @()
+    foreach ($e in @($Entries)) {
+        if ($null -eq $e) { continue }
+        $action = 'resume'; $reason = $null
+        if (-not (& $TestCwd $e.cwd)) { $action = 'skip'; $reason = 'cwd-missing' }
+        elseif (-not (& $TestTranscript $e.sessionId)) { $action = 'fresh' }
+        $plan += [pscustomobject]@{ action = $action; reason = $reason; entry = $e }
+    }
+    return $plan
+}
