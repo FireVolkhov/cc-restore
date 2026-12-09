@@ -168,12 +168,97 @@ function Show-List {
     Write-Output "  already running: $($r.alreadyRunning)"
 }
 
+# ---- install / uninstall -----------------------------------------------------
+
+$TaskName = 'cc-restore'
+
+function Get-LaunchArguments {
+    # conhost --headless runs the script with a console but without a window.
+    param([string]$ModeName)
+    return ('--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}" {1}' -f $PSCommandPath, $ModeName)
+}
+
+function Get-ShortcutPath {
+    return (Join-Path ([Environment]::GetFolderPath('Startup')) 'cc-restore.lnk')
+}
+
+function Stop-Watchers {
+    # Stops other instances of this script that are in watch or logon mode.
+    $stopped = 0
+    $procs = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'")
+    foreach ($p in $procs) {
+        if ($p.ProcessId -eq $PID -or -not $p.CommandLine) { continue }
+        if ($p.CommandLine.IndexOf($PSCommandPath, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        if ($p.CommandLine -notmatch '\s(watch|logon)\s*$') { continue }
+        try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop; $stopped++ } catch { }
+    }
+    return $stopped
+}
+
+function Install-CcRestore {
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $method = $null
+    try {
+        $action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument (Get-LaunchArguments 'logon')
+        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+        # Interactive: the task runs in the user's desktop session, so the terminal window is visible.
+        $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+        # No time limit: by default Task Scheduler kills a task after 72 hours.
+        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
+            -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal `
+            -Settings $settings -Force -ErrorAction Stop | Out-Null
+        $method = "scheduled task '$TaskName' (at logon)"
+        if (Test-Path -LiteralPath (Get-ShortcutPath)) { Remove-Item -LiteralPath (Get-ShortcutPath) -Force }
+    }
+    catch {
+        Write-Output "Could not register a scheduled task ($($_.Exception.Message)); using the Startup folder instead."
+        $shell = New-Object -ComObject WScript.Shell
+        $lnk = $shell.CreateShortcut((Get-ShortcutPath))
+        $lnk.TargetPath = Join-Path $env:SystemRoot 'System32\conhost.exe'
+        $lnk.Arguments = Get-LaunchArguments 'logon'
+        $lnk.WindowStyle = 7
+        $lnk.Save()
+        $method = "shortcut $(Get-ShortcutPath)"
+    }
+
+    # Start recording right away. Deliberately "watch", not "logon": a logon run in
+    # the middle of a working day would reopen sessions closed a minute ago.
+    $null = Stop-Watchers
+    Start-Process -FilePath 'conhost.exe' -ArgumentList (Get-LaunchArguments 'watch') -WindowStyle Hidden
+
+    Say "install: autostart via $method; watcher started"
+    Write-Output "Data folder: $(Get-DataDir)"
+    if ($env:CC_RESTORE_HOME) {
+        Write-Output 'Note: CC_RESTORE_HOME is set only for this console; after a logon the default data folder is used.'
+    }
+}
+
+function Uninstall-CcRestore {
+    $removed = @()
+    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+        $removed += "scheduled task '$TaskName'"
+    }
+    if (Test-Path -LiteralPath (Get-ShortcutPath)) {
+        Remove-Item -LiteralPath (Get-ShortcutPath) -Force
+        $removed += 'Startup shortcut'
+    }
+    $stopped = Stop-Watchers
+    if ($removed.Count -eq 0) { $removed = @('nothing was installed') }
+    Say "uninstall: removed $($removed -join ', '); stopped $stopped watcher(s)"
+    Write-Output "Data folder left in place: $(Get-DataDir)"
+}
+
 switch ($Mode) {
-    'watch'   { Start-Watch }
-    'restore' { Invoke-Restore -DryRun:$DryRun }
-    'logon'   { Invoke-Logon }
-    'list'    { Show-List }
-    default   {
+    'watch'     { Start-Watch }
+    'restore'   { Invoke-Restore -DryRun:$DryRun }
+    'logon'     { Invoke-Logon }
+    'list'      { Show-List }
+    'install'   { Install-CcRestore }
+    'uninstall' { Uninstall-CcRestore }
+    default     {
         Write-Output 'Usage: cc-restore.ps1 <logon|watch|restore|list|install|uninstall> [-DryRun]'
     }
 }
