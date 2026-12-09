@@ -40,3 +40,47 @@ function ConvertFrom-AgentsJson {
     }
     return $result
 }
+
+function Get-SafeFlags {
+    # Picks the launch flags that are safe to replay on restore out of a process
+    # command line. Everything else is dropped on purpose: a positional prompt or a
+    # session selector must never be replayed.
+    param([string]$CommandLine)
+    $noValue   = @('--dangerously-skip-permissions', '--chrome')
+    $oneValue  = @('--permission-mode', '--model')
+    $manyValue = @('--add-dir')
+    $out = @()
+    if ([string]::IsNullOrEmpty($CommandLine)) { return $out }
+
+    $raw = @([regex]::Matches($CommandLine, '(?:"[^"]*"|[^\s"])+') | ForEach-Object { $_.Value })
+    # Index 0 is the program itself.
+    for ($i = 1; $i -lt $raw.Count; $i++) {
+        $token = $raw[$i]
+        if ($token.StartsWith('"')) { continue }   # a quoted argument is never a flag
+        $name = $token -replace '"', ''
+        if ($noValue -ccontains $name) {
+            $out += $name
+        }
+        elseif ($oneValue -ccontains $name) {
+            if (($i + 1) -lt $raw.Count -and -not $raw[$i + 1].StartsWith('-')) {
+                $out += $name
+                $out += ($raw[$i + 1] -replace '"', '')
+                $i++
+            }
+        }
+        elseif ($manyValue -ccontains $name) {
+            $values = @()
+            while (($i + 1) -lt $raw.Count -and -not $raw[$i + 1].StartsWith('-')) {
+                $values += ($raw[$i + 1] -replace '"', '')
+                $i++
+            }
+            if ($values.Count -gt 0) { $out += $name; $out += $values }
+        }
+        else {
+            foreach ($f in ($oneValue + $manyValue)) {
+                if ($name.StartsWith($f + '=') -and $name.Length -gt ($f.Length + 1)) { $out += $name; break }
+            }
+        }
+    }
+    return $out
+}

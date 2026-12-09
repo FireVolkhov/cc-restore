@@ -24,3 +24,32 @@ Describe 'ConvertFrom-AgentsJson' {
         { ConvertFrom-AgentsJson -Json '{"pid":1}' } | Should Throw
     }
 }
+
+Describe 'Get-SafeFlags' {
+    function J($a) { @($a) -join '|' }
+    It 'returns nothing for a bare launch' {
+        @(Get-SafeFlags -CommandLine '"C:\Users\A\.local\bin\claude.exe"').Count | Should Be 0
+    }
+    It 'keeps whitelisted flags and drops the prompt' {
+        J (Get-SafeFlags -CommandLine 'claude.exe --dangerously-skip-permissions --model opus "fix the bug"') |
+            Should Be '--dangerously-skip-permissions|--model|opus'
+    }
+    It 'drops session selectors' {
+        J (Get-SafeFlags -CommandLine 'claude.exe --resume abc-123 -c --session-id x --permission-mode plan') |
+            Should Be '--permission-mode|plan'
+    }
+    It 'takes every value of --add-dir, unquoted' {
+        J (Get-SafeFlags -CommandLine 'claude.exe --add-dir "D:\My Dir" D:\Other --chrome') |
+            Should Be '--add-dir|D:\My Dir|D:\Other|--chrome'
+    }
+    It 'keeps the --flag=value form' {
+        J (Get-SafeFlags -CommandLine 'claude.exe --model=opus') | Should Be '--model=opus'
+    }
+    It 'ignores flag-like text inside a quoted argument' {
+        @(Get-SafeFlags -CommandLine 'claude.exe --append-system-prompt "--model evil"').Count | Should Be 0
+    }
+    It 'returns nothing for empty or null input' {
+        @(Get-SafeFlags -CommandLine '').Count | Should Be 0
+        @(Get-SafeFlags -CommandLine $null).Count | Should Be 0
+    }
+}
