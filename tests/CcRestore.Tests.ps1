@@ -197,3 +197,155 @@ Describe 'Build-WtArguments' {
         Build-WtArguments -Plan @() | Should BeNullOrEmpty
     }
 }
+
+# ---- added after the final review --------------------------------------------
+
+Describe 'ConvertFrom-AgentsJson shape checks' {
+    It 'parses a one-element array' {
+        @(ConvertFrom-AgentsJson -Json '[{"pid":1,"cwd":"D:\\a","kind":"interactive","startedAt":1,"sessionId":"s1"}]').Count | Should Be 1
+    }
+    It 'accepts an array that holds background sessions only' {
+        @(ConvertFrom-AgentsJson -Json '[{"pid":2,"cwd":"D:\\b","kind":"background","startedAt":5,"sessionId":"s2"}]').Count | Should Be 0
+    }
+    It 'throws when a non-empty array holds nothing that looks like a session' {
+        { ConvertFrom-AgentsJson -Json '[1,2]' } | Should Throw
+        { ConvertFrom-AgentsJson -Json '[{"pid":1,"type":"interactive","sessionId":"s","cwd":"D:\\a"}]' } | Should Throw
+    }
+}
+
+Describe 'Get-SafeFlags with an escaped quote' {
+    It 'returns nothing rather than lifting flags out of prompt text' {
+        $line = 'claude.exe "it is 5\" long, never use --dangerously-skip-permissions --model x here"'
+        @(Get-SafeFlags -CommandLine $line).Count | Should Be 0
+    }
+}
+
+Describe 'Build-WtArguments quoting of typographic quotes' {
+    $value = 'D:\It' + [char]0x2019 + 's; Write-Host INJECTED; ' + [char]0x2018 + 'x'
+    $plan = @([pscustomobject]@{ action='resume'; reason=$null
+        entry=[pscustomobject]@{ sessionId='id'; cwd='D:\a'; flags=@('--add-dir', $value) } })
+    $b64 = [regex]::Match((Build-WtArguments -Plan $plan), '-EncodedCommand (\S+)').Groups[1].Value
+    $cmd = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($b64))
+    $tokens = $null; $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($cmd, [ref]$tokens, [ref]$errors)
+    It 'keeps such a value one argument of one command' {
+        @($errors).Count | Should Be 0
+        $ast.EndBlock.Statements.Count | Should Be 1
+        $elements = $ast.EndBlock.Statements[0].PipelineElements[0].CommandElements
+        $elements.Count | Should Be 5
+        $elements[4].Value | Should Be $value
+    }
+}
+
+Describe 'State backup' {
+    $path = Join-Path $TestDrive 'state.json'
+    $live = @([pscustomobject]@{ pid=1; startedAt=2; sessionId='s'; cwd='D:\a'; name='n'; status='idle' })
+    Write-State -Path $path -State (Update-State -State $null -Live $live -NowMs 1 -GetFlags { @() })
+    Write-State -Path $path -State (Update-State -State $null -Live $live -NowMs 2 -GetFlags { @() })
+    It 'keeps the previous state as a backup' {
+        (Read-State -Path ($path + '.bak')).lastTick | Should Be 1
+        (Read-State -Path $path).lastTick | Should Be 2
+    }
+    It 'falls back to the backup when the state file is damaged' {
+        [IO.File]::WriteAllBytes($path, (New-Object byte[] 64))
+        (Read-StateOrBackup -Path $path).lastTick | Should Be 1
+    }
+    It 'returns null when neither file is usable, and for a missing file' {
+        [IO.File]::WriteAllText($path + '.bak', 'garbage')
+        Read-StateOrBackup -Path $path | Should BeNullOrEmpty
+        Read-StateOrBackup -Path (Join-Path $TestDrive 'nope.json') | Should BeNullOrEmpty
+    }
+}
+
+Describe 'Invoke-WatchTick with a damaged state file' {
+    $path = Join-Path $TestDrive 'tick.json'
+    $one = { @([pscustomobject]@{ pid=1; startedAt=2; sessionId='s'; cwd='D:\a'; name='n'; status='idle' }) }
+    $null = Invoke-WatchTick -StatePath $path -GetLive $one -GetFlags { @() } -NowMs 100
+    $null = Invoke-WatchTick -StatePath $path -GetLive $one -GetFlags { @() } -NowMs 200
+    [IO.File]::WriteAllBytes($path, (New-Object byte[] 64))
+    It 'continues from the backup instead of forgetting every session' {
+        Invoke-WatchTick -StatePath $path -GetLive { @() } -GetFlags { @() } -NowMs 300 | Should Be $true
+        $s = Read-State -Path $path
+        @($s.sessions).Count | Should Be 1
+        $s.lastTick | Should Be 300
+    }
+}
+
+Describe 'Heartbeat' {
+    $path = Join-Path $TestDrive 'heartbeat'
+    It 'round-trips the time of the last attempt' {
+        Write-Heartbeat -Path $path -NowMs 1796798752288
+        Read-Heartbeat -Path $path | Should Be 1796798752288
+    }
+    It 'reads 0 for a missing or unreadable file' {
+        Read-Heartbeat -Path (Join-Path $TestDrive 'nope') | Should Be 0
+        [IO.File]::WriteAllText($path, 'garbage')
+        Read-Heartbeat -Path $path | Should Be 0
+    }
+}
+
+Describe 'Test-SnapshotFresh' {
+    $state = [pscustomobject]@{ lastTick = 1000000; sessions = @() }
+    It 'is fresh when the watcher recorded until the end' {
+        Test-SnapshotFresh -State $state -HeartbeatMs 1010000 | Should Be $true
+    }
+    It 'is fresh at exactly 5 minutes without a snapshot' {
+        Test-SnapshotFresh -State $state -HeartbeatMs (1000000 + 300000) | Should Be $true
+    }
+    It 'is stale when the watcher ran for over 5 minutes without a snapshot' {
+        Test-SnapshotFresh -State $state -HeartbeatMs (1000000 + 300001) | Should Be $false
+    }
+    It 'is fresh when there is no heartbeat or no state' {
+        Test-SnapshotFresh -State $state -HeartbeatMs 0 | Should Be $true
+        Test-SnapshotFresh -State $null -HeartbeatMs 5 | Should Be $true
+    }
+}
+
+Describe 'Get-WatcherHealth' {
+    $state = [pscustomobject]@{ lastTick = 1000000; sessions = @() }
+    It 'reports recording' {
+        Get-WatcherHealth -State $state -HeartbeatMs 1000000 -NowMs 1005000 | Should Be 'recording'
+    }
+    It 'reports blind when it runs but has no recent snapshot' {
+        Get-WatcherHealth -State $state -HeartbeatMs 1100000 -NowMs 1105000 | Should Be 'blind'
+    }
+    It 'reports stopped when there is no recent attempt' {
+        Get-WatcherHealth -State $state -HeartbeatMs 1000000 -NowMs 1100000 | Should Be 'stopped'
+        Get-WatcherHealth -State $null -HeartbeatMs 0 -NowMs 1100000 | Should Be 'stopped'
+    }
+}
+
+Describe 'Invoke-NativeCapture' {
+    $cmd = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    It 'returns standard output' {
+        (Invoke-NativeCapture -FilePath $cmd -Arguments '/c echo hello').Trim() | Should Be 'hello'
+    }
+    It 'decodes UTF-8 output' {
+        $out = Invoke-NativeCapture -FilePath $ps -Arguments '-NoProfile -Command "[Console]::OutputEncoding=[Text.Encoding]::UTF8; [string][char]0x444"'
+        $out.Trim() | Should Be ([string][char]0x444)
+    }
+    It 'throws on a non-zero exit code' {
+        { Invoke-NativeCapture -FilePath $cmd -Arguments '/c exit 3' } | Should Throw
+    }
+    It 'gives up on a command that hangs' {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        { Invoke-NativeCapture -FilePath $ps -Arguments '-NoProfile -Command "Start-Sleep 30"' -TimeoutMs 1500 } | Should Throw
+        $sw.Elapsed.TotalSeconds -lt 10 | Should Be $true
+    }
+}
+
+Describe 'cc-restore.ps1 with nothing prepared' {
+    $script = Join-Path $PSScriptRoot '..\cc-restore.ps1'
+    $old = $env:CC_RESTORE_HOME
+    $env:CC_RESTORE_HOME = Join-Path $TestDrive 'home'
+    $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script restore -DryRun 2>&1 | Out-String)
+    $env:CC_RESTORE_HOME = $old
+    It 'says there is nothing to restore' {
+        $out | Should Match 'no pending\.json yet'
+    }
+    It 'prints no PowerShell error' {
+        $out | Should Not Match 'cannot be found'
+        $out | Should Not Match 'cc-restore\.ps1:\d+'
+    }
+}

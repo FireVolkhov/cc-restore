@@ -21,11 +21,16 @@ function ConvertFrom-AgentsJson {
     }
     # 5.1 emits the whole array as one pipeline object; going through a variable
     # gives the elements for both one-element and many-element arrays.
+    if (($Json -replace '\s', '') -eq '[]') { return @() }
     $parsed = ConvertFrom-Json -InputObject $Json
     $result = @()
+    $recognized = 0
     foreach ($i in @($parsed)) {
         if ($null -eq $i) { continue }
-        if ((Get-Prop $i 'kind') -ne 'interactive') { continue }
+        $kind = Get-Prop $i 'kind'
+        if ($null -eq $kind) { continue }
+        $recognized++
+        if ($kind -ne 'interactive') { continue }
         $sid = Get-Prop $i 'sessionId'
         $cwd = Get-Prop $i 'cwd'
         if ([string]::IsNullOrEmpty($sid) -or [string]::IsNullOrEmpty($cwd)) { continue }
@@ -37,6 +42,12 @@ function ConvertFrom-AgentsJson {
             name      = [string](Get-Prop $i 'name')
             status    = [string](Get-Prop $i 'status')
         }
+    }
+    # A non-empty array without a single record we recognize means the output
+    # format changed. Reporting that as "no sessions" would quietly empty the
+    # restore set, so it is a failure instead.
+    if ($recognized -eq 0) {
+        throw 'claude agents --json returned an array without a single session record (has the format changed?)'
     }
     return $result
 }
@@ -51,6 +62,10 @@ function Get-SafeFlags {
     $manyValue = @('--add-dir')
     $out = @()
     if ([string]::IsNullOrEmpty($CommandLine)) { return $out }
+    # An escaped quote (\") makes the simple tokenizer below lose track of where a
+    # quoted prompt ends, and flag-like words inside the prompt would be taken for
+    # flags. Restoring without flags is the safe side.
+    if ($CommandLine.Contains('\"')) { return $out }
 
     $raw = @([regex]::Matches($CommandLine, '(?:"[^"]*"|[^\s"])+') | ForEach-Object { $_.Value })
     # Index 0 is the program itself.
@@ -187,13 +202,77 @@ function Write-State {
     $obj = [ordered]@{ lastTick = [long](Get-Prop $State 'lastTick'); sessions = $entries.ToArray() }
     $json = ConvertTo-Json -InputObject $obj -Depth 6
     $tmp = $Path + '.tmp'
-    [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
+    $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes($json)
+    $stream = New-Object IO.FileStream($tmp, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        $stream.Write($bytes, 0, $bytes.Length)
+        # Through to the disk: after a power cut the rename may survive while
+        # unflushed data does not.
+        $stream.Flush($true)
+    }
+    finally { $stream.Dispose() }
     if (Test-Path -LiteralPath $Path) {
-        [IO.File]::Replace($tmp, $Path, [NullString]::Value)   # not $null: PowerShell would pass it as an empty string
+        # The previous state stays as <file>.bak, see Read-StateOrBackup.
+        [IO.File]::Replace($tmp, $Path, ($Path + '.bak'))
     }
     else {
         [IO.File]::Move($tmp, $Path)
     }
+}
+
+function Read-StateOrBackup {
+    # The state, or the previous one when the file is damaged (power cut, blue
+    # screen). $null when there is nothing usable. Never throws.
+    param([string]$Path)
+    try { return (Read-State -Path $Path) } catch { }
+    try { return (Read-State -Path ($Path + '.bak')) } catch { }
+    return $null
+}
+
+# ---- watcher health ------------------------------------------------------------
+# The heartbeat is the time of the watcher's last attempt; lastTick in the state is
+# the time of its last successful snapshot. The gap between them tells a watcher
+# that could not list sessions from a machine that was simply switched off.
+
+$script:MaxBlindMs = 300000      # 5 minutes without a snapshot: do not trust it
+$script:HealthyAgeMs = 30000     # 3 ticks
+
+function Write-Heartbeat {
+    param([string]$Path, [long]$NowMs)
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    [IO.File]::WriteAllText($Path, [string]$NowMs, (New-Object Text.UTF8Encoding($false)))
+}
+
+function Read-Heartbeat {
+    # 0 when there is no usable heartbeat.
+    param([string]$Path)
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { return [long]0 }
+        $value = [long]0
+        if ([long]::TryParse(([IO.File]::ReadAllText($Path)).Trim(), [ref]$value)) { return $value }
+    }
+    catch { }
+    return [long]0
+}
+
+function Test-SnapshotFresh {
+    # $false when the watcher kept running for more than 5 minutes after its last
+    # snapshot: it could not see the sessions, so the snapshot says nothing about
+    # what was open at shutdown.
+    param($State, [long]$HeartbeatMs)
+    if ($null -eq $State -or $HeartbeatMs -le 0) { return $true }
+    return (($HeartbeatMs - [long](Get-Prop $State 'lastTick')) -le $script:MaxBlindMs)
+}
+
+function Get-WatcherHealth {
+    # 'recording', 'blind' (runs but cannot list sessions) or 'stopped'.
+    param($State, [long]$HeartbeatMs, [long]$NowMs)
+    if ($HeartbeatMs -le 0 -or ($NowMs - $HeartbeatMs) -gt $script:HealthyAgeMs) { return 'stopped' }
+    if ($null -eq $State -or ($NowMs - [long](Get-Prop $State 'lastTick')) -gt $script:HealthyAgeMs) { return 'blind' }
+    return 'recording'
 }
 
 function Invoke-WatchTick {
@@ -203,7 +282,7 @@ function Invoke-WatchTick {
     param([string]$StatePath, [scriptblock]$GetLive, [scriptblock]$GetFlags, [long]$NowMs)
     try { $live = @(& $GetLive) } catch { return $false }
     $state = $null
-    try { $state = Read-State -Path $StatePath } catch { $state = $null }   # corrupt: start over
+    $state = Read-StateOrBackup -Path $StatePath   # damaged: previous state, else start over
     $new = Update-State -State $state -Live $live -NowMs $NowMs -GetFlags $GetFlags
     Write-State -Path $StatePath -State $new
     return $true
@@ -254,9 +333,10 @@ function New-RestorePlan {
 }
 
 function ConvertTo-PsLiteral {
-    # A PowerShell single-quoted literal: nothing inside it is ever expanded.
+    # A PowerShell single-quoted literal. PowerShell also accepts the typographic
+    # quotes U+2018..U+201B as delimiters; the engine's own escaper doubles all of them.
     param([string]$Text)
-    return "'" + ($Text -replace "'", "''") + "'"
+    return "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Text) + "'"
 }
 
 function Build-WtArguments {
@@ -300,13 +380,38 @@ function Get-DataDir {
 function Get-LiveSessions {
     # Throws when the list cannot be obtained, so that callers can tell a failed
     # listing from "no sessions".
-    $ErrorActionPreference = 'Continue'
-    # claude prints UTF-8; 5.1 decodes native output with the console code page.
-    try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
-    $null = Get-Command claude -ErrorAction Stop
-    $out = & claude agents --json 2>$null
-    if ($LASTEXITCODE -ne 0) { throw "claude agents --json exited with code $LASTEXITCODE" }
-    return ConvertFrom-AgentsJson -Json (($out | Out-String))
+    $exe = (Get-Command claude -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $out = Invoke-NativeCapture -FilePath $exe -Arguments 'agents --json' -TimeoutMs 15000
+    return ConvertFrom-AgentsJson -Json $out
+}
+
+function Invoke-NativeCapture {
+    # Runs a program and returns its standard output decoded as UTF-8. Throws on a
+    # non-zero exit code and when the program does not finish in time: a watcher
+    # stuck on a hung call would stop recording without a trace.
+    param([string]$FilePath, [string]$Arguments, [int]$TimeoutMs = 15000)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = $Arguments
+    $psi.WorkingDirectory = $env:USERPROFILE
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $process = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $process.StandardInput.Close()
+        $reading = $process.StandardOutput.ReadToEndAsync()
+        if (-not $process.WaitForExit($TimeoutMs)) {
+            try { $process.Kill() } catch { }
+            throw "no answer within $TimeoutMs ms: $FilePath $Arguments"
+        }
+        $process.WaitForExit()   # lets the asynchronous read finish
+        if ($process.ExitCode -ne 0) { throw "exit code $($process.ExitCode): $FilePath $Arguments" }
+        return $reading.Result
+    }
+    finally { $process.Dispose() }
 }
 
 function Get-ProcessCommandLine {

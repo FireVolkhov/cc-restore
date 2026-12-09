@@ -25,9 +25,11 @@ $LogonDelaySeconds = 20
 function Get-NowMs { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
 
 function Say {
-    # To the console and to the log.
+    # To the console and to the log. Write-Host, not Write-Output: this is called
+    # from functions that return values, and pipeline output would become part of
+    # what they return.
     param([string]$Message)
-    Write-Output $Message
+    Write-Host $Message
     Write-Log $Message
 }
 
@@ -44,9 +46,12 @@ function Start-Watch {
         Write-Log "watch: started (pid $PID)"
         $statePath = Join-Path (Get-DataDir) 'state.json'
         $failing = $false
+        $heartbeatPath = Join-Path (Get-DataDir) 'heartbeat'
         while ($true) {
             $script:ListError = $null
             $ok = $false
+            # The time of this attempt, kept apart from the state: see Test-SnapshotFresh.
+            try { Write-Heartbeat -Path $heartbeatPath -NowMs (Get-NowMs) } catch { }
             try {
                 $ok = Invoke-WatchTick -StatePath $statePath -NowMs (Get-NowMs) `
                     -GetLive { try { Get-LiveSessions } catch { $script:ListError = $_.Exception.Message; throw } } `
@@ -127,9 +132,10 @@ function Invoke-Restore {
 function Invoke-Logon {
     Start-Sleep -Seconds $LogonDelaySeconds
     $dir = Get-DataDir
-    $state = $null
-    try { $state = Read-State -Path (Join-Path $dir 'state.json') }
-    catch { Write-Log "logon: state.json is unreadable, nothing to restore: $($_.Exception.Message)" }
+    $state = Read-StateOrBackup -Path (Join-Path $dir 'state.json')
+    if ($null -eq $state) { Write-Log 'logon: no usable saved state, nothing to restore' }
+    # Read before the watcher starts and overwrites it.
+    $heartbeat = Read-Heartbeat -Path (Join-Path $dir 'heartbeat')
 
     $liveIds = @()
     try { $liveIds = @(Get-LiveSessions | ForEach-Object { $_.sessionId }) }
@@ -140,8 +146,15 @@ function Invoke-Logon {
     Write-State -Path (Join-Path $dir 'pending.json') -State ([pscustomobject]@{ lastTick = (Get-NowMs); sessions = $set })
     Write-Log "logon: $($set.Count) session(s) were open at shutdown"
 
-    try { Invoke-Restore -AssumeNoneRunningOnFailure | Out-Null }
-    catch { Write-Log "logon: restore failed: $($_.Exception.Message)" }
+    if (Test-SnapshotFresh -State $state -HeartbeatMs $heartbeat) {
+        try { Invoke-Restore -AssumeNoneRunningOnFailure | Out-Null }
+        catch { Write-Log "logon: restore failed: $($_.Exception.Message)" }
+    }
+    else {
+        $minutes = [int](($heartbeat - $state.lastTick) / 60000)
+        Write-Log ("logon: NOT opening anything: before shutdown the watcher ran for $minutes min without being " +
+            "able to list sessions, so the saved list is out of date. See 'restore -DryRun'; 'restore' opens it anyway.")
+    }
     Start-Watch
 }
 
@@ -156,6 +169,17 @@ function Show-List {
     }
     Write-Output ''
     Write-Output "Data folder: $(Get-DataDir)"
+    $state = Read-StateOrBackup -Path (Join-Path (Get-DataDir) 'state.json')
+    $heartbeat = Read-Heartbeat -Path (Join-Path (Get-DataDir) 'heartbeat')
+    $now = Get-NowMs
+    switch (Get-WatcherHealth -State $state -HeartbeatMs $heartbeat -NowMs $now) {
+        'recording' {
+            $recent = @(Select-RestoreSet -State $state -LiveSessionIds @())
+            Write-Output ("Watcher: recording, last snapshot {0} s ago, {1} session(s) in it" -f [int](($now - $state.lastTick) / 1000), $recent.Count)
+        }
+        'blind'     { Write-Output 'Watcher: RUNNING BUT NOT RECORDING - it cannot list sessions, see cc-restore.log' }
+        default     { Write-Output 'Watcher: NOT RUNNING - nothing is being recorded (run "install")' }
+    }
     $pendingPath = Join-Path (Get-DataDir) 'pending.json'
     if (-not (Test-Path -LiteralPath $pendingPath)) {
         Write-Output 'Last prepared restore: none yet'
