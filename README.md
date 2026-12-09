@@ -97,3 +97,7 @@ powershell -NoProfile -Command "Invoke-Pester -Path tests -EnableExit"
 
 Нужен Pester 3.4, который идёт вместе с Windows. Исходники `.ps1` и `.psm1` должны
 оставаться в ASCII: Windows PowerShell 5.1 читает файлы без BOM в системной кодировке.
+
+## Лицензия
+
+[MIT](LICENSE): можно свободно использовать, менять и распространять.
