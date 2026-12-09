@@ -1,4 +1,4 @@
-Import-Module "$PSScriptRoot\..\CcRestore.psm1" -Force
+Import-Module "$PSScriptRoot\..\CcRestore.psm1" -Force -DisableNameChecking
 
 Describe 'ConvertFrom-AgentsJson' {
     $two = '[{"pid":1,"cwd":"D:\\a","kind":"interactive","startedAt":1796634095925,"sessionId":"s1","name":"\u0444\u0438\u043a\u0441","status":"idle"},' +

@@ -288,3 +288,55 @@ function Build-WtArguments {
     if ($tabs.Count -eq 0) { return $null }
     return '-w new ' + ($tabs -join ' ; ')
 }
+
+# ---- input/output (thin, not unit-tested) ------------------------------------
+
+function Get-DataDir {
+    # CC_RESTORE_HOME lets checks run against a scratch folder.
+    if ($env:CC_RESTORE_HOME) { return $env:CC_RESTORE_HOME }
+    return (Join-Path $env:LOCALAPPDATA 'cc-restore')
+}
+
+function Get-LiveSessions {
+    # Throws when the list cannot be obtained, so that callers can tell a failed
+    # listing from "no sessions".
+    $ErrorActionPreference = 'Continue'
+    # claude prints UTF-8; 5.1 decodes native output with the console code page.
+    try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
+    $null = Get-Command claude -ErrorAction Stop
+    $out = & claude agents --json 2>$null
+    if ($LASTEXITCODE -ne 0) { throw "claude agents --json exited with code $LASTEXITCODE" }
+    return ConvertFrom-AgentsJson -Json (($out | Out-String))
+}
+
+function Get-ProcessCommandLine {
+    param([int]$ProcessId)
+    $p = Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction Stop
+    return [string](Get-Prop $p 'CommandLine')
+}
+
+function Test-Transcript {
+    # Is there a saved conversation for this session id? Found by file name, so
+    # this does not depend on how Claude Code names project folders.
+    param([string]$SessionId)
+    if ($SessionId -notmatch '^[0-9A-Za-z-]+$') { return $false }
+    $root = $env:CLAUDE_CONFIG_DIR
+    if (-not $root) { $root = Join-Path $env:USERPROFILE '.claude' }
+    return (Test-Path -Path (Join-Path $root "projects\*\$SessionId.jsonl") -PathType Leaf)
+}
+
+function Write-Log {
+    # Never throws: logging must not take the watcher down.
+    param([string]$Message)
+    try {
+        $dir = Get-DataDir
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        $path = Join-Path $dir 'cc-restore.log'
+        if ((Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path).Length -gt 1MB)) {
+            Move-Item -LiteralPath $path -Destination ($path + '.1') -Force
+        }
+        $line = '{0} {1}{2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message, "`r`n"
+        [IO.File]::AppendAllText($path, $line, (New-Object Text.UTF8Encoding($false)))
+    }
+    catch { }
+}
