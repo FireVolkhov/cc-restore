@@ -162,3 +162,38 @@ Describe 'New-RestorePlan' {
         $p[2].reason | Should Be 'cwd-missing'
     }
 }
+
+Describe 'Build-WtArguments' {
+    function Dec($b64) { [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($b64)) }
+    function P($action, $sid, $cwd, $flags) {
+        [pscustomobject]@{ action=$action; reason=$null; entry=[pscustomobject]@{ sessionId=$sid; cwd=$cwd; flags=$flags } }
+    }
+    $plan = @(
+        (P 'resume' 'aaaa-1' 'D:\Projects\Sample' @()),
+        (P 'skip'   'zzzz-9' 'D:\gone' @()),
+        (P 'resume' 'bbbb-2' 'C:\My Work\' @('--model','opus','--add-dir',"D:\O'Neil Dir")),
+        (P 'fresh'  'cccc-3' 'D:\' @('--chrome')))
+    $s = Build-WtArguments -Plan $plan
+    $tabs = $s -split ' ; '
+    $cmds = [regex]::Matches($s, '-EncodedCommand (\S+)') | ForEach-Object { Dec $_.Groups[1].Value }
+    It 'opens one new window with a tab per non-skipped session' {
+        $s.StartsWith('-w new new-tab -d "D:\Projects\Sample" powershell.exe -NoExit -EncodedCommand ') | Should Be $true
+        $tabs.Count | Should Be 3
+    }
+    It 'doubles a trailing backslash so the closing quote survives' {
+        $tabs[1].StartsWith('new-tab -d "C:\My Work\\" ') | Should Be $true
+        $tabs[2].StartsWith('new-tab -d "D:\\" ') | Should Be $true
+    }
+    It 'encodes the claude command with single-quoted arguments' {
+        $cmds[0] | Should Be "claude --resume 'aaaa-1'"
+        $cmds[1] | Should Be "claude --resume 'bbbb-2' '--model' 'opus' '--add-dir' 'D:\O''Neil Dir'"
+        $cmds[2] | Should Be "claude '--chrome'"
+    }
+    It 'escapes a semicolon in the directory' {
+        (Build-WtArguments -Plan @((P 'resume' 'x' 'D:\a;b' @()))).Contains('-d "D:\a\;b"') | Should Be $true
+    }
+    It 'returns null when there is nothing to open' {
+        Build-WtArguments -Plan @((P 'skip' 'x' 'D:\gone' @())) | Should BeNullOrEmpty
+        Build-WtArguments -Plan @() | Should BeNullOrEmpty
+    }
+}

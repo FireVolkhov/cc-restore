@@ -252,3 +252,39 @@ function New-RestorePlan {
     }
     return $plan
 }
+
+function ConvertTo-PsLiteral {
+    # A PowerShell single-quoted literal: nothing inside it is ever expanded.
+    param([string]$Text)
+    return "'" + ($Text -replace "'", "''") + "'"
+}
+
+function Build-WtArguments {
+    # Argument string for wt.exe: one new window, one tab per session.
+    # The claude command travels base64-encoded (-EncodedCommand), so no quote,
+    # space or semicolon in a path or flag can break out of it; wt splits its own
+    # command line on ';'.
+    param([object[]]$Plan)
+    $tabs = @()
+    foreach ($item in @($Plan)) {
+        if ($null -eq $item) { continue }
+        if ($item.action -ne 'resume' -and $item.action -ne 'fresh') { continue }
+        $e = $item.entry
+        $parts = @('claude')
+        if ($item.action -eq 'resume') {
+            $parts += '--resume'
+            $parts += (ConvertTo-PsLiteral ([string]$e.sessionId))
+        }
+        foreach ($f in @(Get-Prop $e 'flags')) {
+            if ($null -ne $f) { $parts += (ConvertTo-PsLiteral ([string]$f)) }
+        }
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($parts -join ' '))
+
+        $dir = ([string]$e.cwd).Replace(';', '\;')
+        # A trailing backslash would escape the closing quote.
+        if ($dir.EndsWith('\')) { $dir += '\' }
+        $tabs += ('new-tab -d "{0}" powershell.exe -NoExit -EncodedCommand {1}' -f $dir, $encoded)
+    }
+    if ($tabs.Count -eq 0) { return $null }
+    return '-w new ' + ($tabs -join ' ; ')
+}
