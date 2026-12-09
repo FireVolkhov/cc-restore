@@ -84,3 +84,127 @@ function Get-SafeFlags {
     }
     return $out
 }
+
+# ---- state -------------------------------------------------------------------
+# State shape: { lastTick: <unix ms>; sessions: [ entry, ... ] }
+# Entry: key ("<pid>:<startedAt>", identifies one process), pid, startedAt,
+#        sessionId, cwd, name, status, flags (string[]), lastSeen (unix ms).
+
+$script:MaxEntryAgeMs = 86400000
+
+function ConvertTo-Entry {
+    # Canonical copy of an entry. Arrays are rebuilt explicitly: 5.1 turns a
+    # one-element array into a scalar and an empty one into $null on the way
+    # through JSON and the pipeline.
+    param($Entry)
+    $flags = New-Object System.Collections.Generic.List[string]
+    foreach ($f in @(Get-Prop $Entry 'flags')) {
+        if ($null -ne $f) { $flags.Add([string]$f) }
+    }
+    return [pscustomobject]@{
+        key       = [string](Get-Prop $Entry 'key')
+        pid       = [int](Get-Prop $Entry 'pid')
+        startedAt = [long](Get-Prop $Entry 'startedAt')
+        sessionId = [string](Get-Prop $Entry 'sessionId')
+        cwd       = [string](Get-Prop $Entry 'cwd')
+        name      = [string](Get-Prop $Entry 'name')
+        status    = [string](Get-Prop $Entry 'status')
+        flags     = $flags.ToArray()
+        lastSeen  = [long](Get-Prop $Entry 'lastSeen')
+    }
+}
+
+function Get-StateEntries {
+    param($State)
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($e in @(Get-Prop $State 'sessions')) {
+        if ($null -ne $e) { $list.Add((ConvertTo-Entry $e)) }
+    }
+    return ,$list
+}
+
+function Update-State {
+    # Folds the currently live sessions into the state. Never mutates its input.
+    # GetFlags (pid -> string[]) is called once per process, when it is first seen.
+    param($State, [object[]]$Live, [long]$NowMs, [scriptblock]$GetFlags)
+    $entries = Get-StateEntries $State
+    $byKey = @{}
+    foreach ($e in $entries) { $byKey[$e.key] = $e }
+
+    foreach ($l in @($Live)) {
+        if ($null -eq $l) { continue }
+        $key = '{0}:{1}' -f $l.pid, $l.startedAt
+        if ($byKey.ContainsKey($key)) {
+            $e = $byKey[$key]
+            $e.sessionId = [string]$l.sessionId
+            $e.cwd = [string]$l.cwd
+            $e.name = [string]$l.name
+            $e.status = [string]$l.status
+            $e.lastSeen = $NowMs
+        }
+        else {
+            $flags = @()
+            try { $flags = @(& $GetFlags $l.pid) } catch { $flags = @() }
+            $e = ConvertTo-Entry ([pscustomobject]@{
+                key = $key; pid = $l.pid; startedAt = $l.startedAt; sessionId = $l.sessionId
+                cwd = $l.cwd; name = $l.name; status = $l.status; flags = $flags; lastSeen = $NowMs
+            })
+            $byKey[$key] = $e
+            $entries.Add($e)
+        }
+    }
+
+    $kept = New-Object System.Collections.Generic.List[object]
+    foreach ($e in $entries) {
+        if (($NowMs - $e.lastSeen) -le $script:MaxEntryAgeMs) { $kept.Add($e) }
+    }
+    return [pscustomobject]@{ lastTick = $NowMs; sessions = $kept.ToArray() }
+}
+
+function Read-State {
+    # Returns $null when the file does not exist; throws when it cannot be parsed.
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $text = [IO.File]::ReadAllText($Path, (New-Object Text.UTF8Encoding($false)))
+    if ([string]::IsNullOrWhiteSpace($text)) { throw "state file is empty: $Path" }
+    $o = ConvertFrom-Json -InputObject $text
+    if ($null -eq $o -or $null -eq $o.PSObject.Properties['lastTick']) {
+        throw "state file has no lastTick: $Path"
+    }
+    $entries = Get-StateEntries $o
+    return [pscustomobject]@{ lastTick = [long]$o.lastTick; sessions = $entries.ToArray() }
+}
+
+function Write-State {
+    # UTF-8 without BOM, written to a temp file and swapped in, so a crash
+    # mid-write cannot leave a half-written state file.
+    param([string]$Path, $State)
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    $entries = Get-StateEntries $State
+    $obj = [ordered]@{ lastTick = [long](Get-Prop $State 'lastTick'); sessions = $entries.ToArray() }
+    $json = ConvertTo-Json -InputObject $obj -Depth 6
+    $tmp = $Path + '.tmp'
+    [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
+    if (Test-Path -LiteralPath $Path) {
+        [IO.File]::Replace($tmp, $Path, $null)
+    }
+    else {
+        [IO.File]::Move($tmp, $Path)
+    }
+}
+
+function Invoke-WatchTick {
+    # One watcher step. Returns $false and leaves the state file alone when the
+    # list of live sessions could not be obtained: a failed listing is not the
+    # same as "no sessions".
+    param([string]$StatePath, [scriptblock]$GetLive, [scriptblock]$GetFlags, [long]$NowMs)
+    try { $live = @(& $GetLive) } catch { return $false }
+    $state = $null
+    try { $state = Read-State -Path $StatePath } catch { $state = $null }   # corrupt: start over
+    $new = Update-State -State $state -Live $live -NowMs $NowMs -GetFlags $GetFlags
+    Write-State -Path $StatePath -State $new
+    return $true
+}

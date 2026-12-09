@@ -53,3 +53,80 @@ Describe 'Get-SafeFlags' {
         @(Get-SafeFlags -CommandLine $null).Count | Should Be 0
     }
 }
+
+Describe 'Update-State' {
+    $live = @([pscustomobject]@{ pid=100; startedAt=1000; sessionId='s1'; cwd='D:\a'; name='n1'; status='idle' })
+    $s1 = Update-State -State $null -Live $live -NowMs 50000 -GetFlags { param($p) @('--chrome') }
+    It 'records a new session' {
+        $s1.lastTick | Should Be 50000
+        @($s1.sessions).Count | Should Be 1
+        $s1.sessions[0].key | Should Be '100:1000'
+        (@($s1.sessions[0].flags) -join '|') | Should Be '--chrome'
+        $s1.sessions[0].lastSeen | Should Be 50000
+    }
+    $live2 = @([pscustomobject]@{ pid=100; startedAt=1000; sessionId='s2'; cwd='D:\a'; name='n1'; status='busy' })
+    $s2 = Update-State -State $s1 -Live $live2 -NowMs 60000 -GetFlags { throw 'must not be called for a known process' }
+    It 'follows a changed sessionId and does not re-read flags' {
+        @($s2.sessions).Count | Should Be 1
+        $s2.sessions[0].sessionId | Should Be 's2'
+        $s2.sessions[0].status | Should Be 'busy'
+        (@($s2.sessions[0].flags) -join '|') | Should Be '--chrome'
+        $s2.sessions[0].lastSeen | Should Be 60000
+    }
+    It 'keeps entries and advances lastTick when nothing is alive' {
+        $s3 = Update-State -State $s2 -Live @() -NowMs 70000 -GetFlags { @() }
+        $s3.lastTick | Should Be 70000
+        $s3.sessions[0].lastSeen | Should Be 60000
+    }
+    It 'drops entries not seen for more than 86400000 ms' {
+        $s4 = Update-State -State $s2 -Live @() -NowMs (60000 + 86400000 + 1) -GetFlags { @() }
+        @($s4.sessions).Count | Should Be 0
+    }
+    It 'records the session with no flags when GetFlags fails' {
+        $s5 = Update-State -State $null -Live $live -NowMs 1 -GetFlags { throw 'access denied' }
+        @($s5.sessions).Count | Should Be 1
+        @($s5.sessions[0].flags).Count | Should Be 0
+    }
+}
+
+Describe 'Read-State / Write-State' {
+    $name = -join [char[]](0x444,0x438,0x43A,0x441)
+    $path = Join-Path $TestDrive 'state.json'
+    $live = @([pscustomobject]@{ pid=7; startedAt=9; sessionId='s'; cwd='D:\a'; name=$name; status='idle' })
+    Write-State -Path $path -State (Update-State -State $null -Live $live -NowMs 5 -GetFlags { @() })
+    $r = Read-State -Path $path
+    It 'round-trips one session with a Cyrillic name and empty flags' {
+        @($r.sessions).Count | Should Be 1
+        $r.sessions[0].name | Should Be $name
+        @($r.sessions[0].flags).Count | Should Be 0
+        $r.lastTick | Should Be 5
+    }
+    It 'writes UTF-8 without BOM and leaves no temp file' {
+        ([IO.File]::ReadAllBytes($path))[0] | Should Be 0x7B
+        @(Get-ChildItem $TestDrive).Count | Should Be 1
+    }
+    It 'returns null for a missing file and throws for a corrupt one' {
+        Read-State -Path (Join-Path $TestDrive 'nope.json') | Should BeNullOrEmpty
+        $bad = Join-Path $TestDrive 'bad.json'; [IO.File]::WriteAllText($bad, '{"lastTick":')
+        { Read-State -Path $bad } | Should Throw
+    }
+}
+
+Describe 'Invoke-WatchTick' {
+    $path = Join-Path $TestDrive 'tick.json'
+    $one = { @([pscustomobject]@{ pid=1; startedAt=2; sessionId='s'; cwd='D:\a'; name='n'; status='idle' }) }
+    It 'writes state on success' {
+        Invoke-WatchTick -StatePath $path -GetLive $one -GetFlags { @() } -NowMs 100 | Should Be $true
+        (Read-State -Path $path).lastTick | Should Be 100
+    }
+    It 'leaves the file untouched when the listing fails' {
+        $before = [IO.File]::ReadAllText($path)
+        Invoke-WatchTick -StatePath $path -GetLive { throw 'boom' } -GetFlags { @() } -NowMs 200 | Should Be $false
+        [IO.File]::ReadAllText($path) | Should Be $before
+    }
+    It 'starts over when the state file is corrupt' {
+        [IO.File]::WriteAllText($path, 'garbage')
+        Invoke-WatchTick -StatePath $path -GetLive $one -GetFlags { @() } -NowMs 300 | Should Be $true
+        (Read-State -Path $path).lastTick | Should Be 300
+    }
+}
